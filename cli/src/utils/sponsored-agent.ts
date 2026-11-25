@@ -277,6 +277,10 @@ export function sponsoredAgentDefinition(options: {
     ...(model ? { model } : {}),
     isFreebuff,
     noAskUser: true,
+    // A sponsored run's toolset is narrowed to its reviewed grant, and a
+    // spawnable list without the tool is invalid, so it never carries the
+    // spawn surface at all.
+    singleSubagent: false,
     // A sponsored run follows its reviewed procedure, unchanged.
     batching: false,
   })

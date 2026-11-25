@@ -240,6 +240,41 @@ ${leanGuidance}${batching ? `\n${BATCHING_GUIDANCE}` : ''}`,
 }
 
 /**
+ * What a root with `singleSubagent` may spawn: the two free-mode helpers that
+ * find files and run one command.
+ *
+ * Both already have a free-mode allowlist entry (FREE_MODE_AGENT_MODELS in
+ * common/src/constants/free-agents.ts), so a spawn from a Freebuff root needs no
+ * new server-side registration, and neither edits the repository: the root stays
+ * the only writer, and the verification stays the root's.
+ */
+export const SINGLE_SUBAGENT_SPAWNABLE_AGENTS = [
+  'file-picker',
+  'basher',
+] as const
+
+/**
+ * Appended after the CLI appendix when a root carries `singleSubagent`.
+ *
+ * This is not a way back to base3-fast's fan-out: the tool accepts six agents
+ * per call, so the one-at-a-time rule is stated where the model reads it, in
+ * the root's own prompt. Kept short, because a helper is the exception and the
+ * common case is the root doing the work itself.
+ */
+export const SINGLE_SUBAGENT_GUIDANCE = `
+# One helper at a time
+
+You can hand a single job to a single subagent with spawn_agents, and you may have one running at a time: pass exactly one entry per call, and the next only after its result is back. Nothing runs in parallel with you, and no helper runs beside another helper.
+
+This is for work that goes better in a clean context than in this conversation: a focused search across a large tree, or a command whose full log you do not want to keep. Do the work yourself otherwise — a helper does not make a small task quicker, and it does not see this conversation unless you put everything it needs in the prompt.
+
+- **file-picker** finds the files a task touches. Describe the feature or symbol, add the paths you already know, and read what it lists.
+- **basher** runs one terminal command and reports the result. Use it when you want a check run without its log landing here, then read the result and fix what failed.
+
+Neither helper edits files, so the changes are yours and the verification is yours. If a report is not what you needed, spawn the helper again with a better prompt.
+`.trim()
+
+/**
  * The CLI's own base3 roots — Codebuff's DEFAULT and LITE modes, and every
  * Freebuff model the picker offers.
  *
@@ -278,6 +313,12 @@ export function createBase3CliRoot(
     compaction?: RootCompactionPolicy
     /** See createBase3. */
     compiledModelId?: string
+    /** One helper at a time, with the harness otherwise untouched. On for the
+     *  Freebuff CLI roots; off where a root already has its own spawn list (the
+     *  base3-fast fan-out), on a frozen benchmark arm, and on a sponsored run
+     *  whose toolset is narrowed to a reviewed grant. See
+     *  SINGLE_SUBAGENT_GUIDANCE. */
+    singleSubagent?: boolean
     /** See createBase3. On for CLI roots; the sponsored root turns it off. */
     batching?: boolean
   } = {},
@@ -287,6 +328,7 @@ export function createBase3CliRoot(
     isFreebuff = false,
     noAskUser = false,
     noWeb = false,
+    singleSubagent = isFreebuff,
     extraSystemPrompt,
   } = options
   const base3 = createBase3(model, {
@@ -313,13 +355,17 @@ export function createBase3CliRoot(
       'render_ui',
       'skill',
       'generate_image',
+      ...(singleSubagent ? (['spawn_agents'] as const) : []),
     ],
+    ...(singleSubagent
+      ? { spawnableAgents: [...SINGLE_SUBAGENT_SPAWNABLE_AGENTS] }
+      : {}),
     systemPrompt: `${base3.systemPrompt}
 ${extraSystemPrompt ? `${extraSystemPrompt}\n` : ''}${buildCliAppendix({
       isFreebuff,
       model: options.modelLabel ?? model,
       noAskUser,
-    })}`,
+    })}${singleSubagent ? `\n\n${SINGLE_SUBAGENT_GUIDANCE}` : ''}`,
   }
 
   const withheld = new Set<string>([

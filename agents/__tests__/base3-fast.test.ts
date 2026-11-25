@@ -26,7 +26,11 @@ import base3FastFreeDeepseekFlash from '../base3-fast-free-deepseek-flash'
 import base3FastFreeDeepseekFlashEvals from '../base3-fast-free-deepseek-flash-evals'
 import base3FreeDeepseekFlashEvals from '../base3-free-deepseek-flash-evals'
 import base3FastWorkerDeepseekFlash from '../base3-fast-worker-deepseek-flash'
-import { createBase3, createBase3CliRoot } from '../base3'
+import {
+  createBase3,
+  createBase3CliRoot,
+  SINGLE_SUBAGENT_SPAWNABLE_AGENTS,
+} from '../base3'
 
 /**
  * The base3-fast harness (agents/base3-fast.ts): base3 plus a fan-out. No
@@ -69,8 +73,10 @@ describe('the fast-mode root', () => {
       isFreebuff: true,
     })
     expect(root.toolNames).toEqual(plain.toolNames)
-    expect(root.toolNames).not.toContain('spawn_agents')
-    expect(root.spawnableAgents).toBeUndefined()
+    // The single-subagent surface reached every shipped Freebuff root, so this
+    // one carries it too. What it does not carry is the fan-out.
+    expect(root.toolNames).toContain('spawn_agents')
+    expect(root.spawnableAgents).toEqual([...SINGLE_SUBAGENT_SPAWNABLE_AGENTS])
     expect(root.systemPrompt).toBe(plain.systemPrompt)
     expect(root.systemPrompt).not.toContain(BASE3_FAST_GUIDANCE)
   })
@@ -84,7 +90,10 @@ describe('the base3-fast root', () => {
       model: FREEBUFF_DEEPSEEK_V4_FLASH_FAST_MODEL_ID,
       isFreebuff: true,
     })
-    expect(root.toolNames).toEqual([...plain.toolNames!, 'spawn_agents'])
+    expect(root.toolNames).toEqual([
+      ...plain.toolNames!.filter((name) => name !== 'spawn_agents'),
+      'spawn_agents',
+    ])
     expect(root.spawnableAgents).toEqual([...BASE3_FAST_SPAWNABLE_AGENTS])
     // Searchers for context, in parallel; the worker for slices.
     expect(root.spawnableAgents).not.toContain('file-picker')

@@ -126,6 +126,9 @@ export function createBase3FastCliRoot(
   const root = createBase3CliRoot({
     model,
     isFreebuff: true,
+    // Fast mode keeps its own fan-out, so it does not take the single-subagent
+    // surface: two spawn lists on one root would offer spawn_agents twice.
+    singleSubagent: false,
     noAskUser,
     noWeb,
     extraSystemPrompt: buildBase3FastGuidance(workerAgentId),

@@ -18,6 +18,10 @@ const definition = {
     // read_url is refused by the bench, and a search result quoting its current
     // code is the answer key. Both arms lose the two tools together.
     noWeb: true,
+    // The bench arm stays the harness it has always been measured as. A helper
+    // here would change the base3 arm between runs, not just the change under
+    // test.
+    singleSubagent: false,
   }),
   id: 'base3-free-deepseek-flash-evals',
   displayName: 'Buffy on DeepSeek Flash (evals)',

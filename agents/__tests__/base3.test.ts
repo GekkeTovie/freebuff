@@ -1,6 +1,7 @@
 import { isFreebuffLimitedOfferModelId } from '@codebuff/common/constants/freebuff-models'
 import {
   FREEBUFF_CLI_BASE3_AGENT_ID_BY_MODEL,
+  FREE_MODE_AGENT_MODELS,
   hasFreebuffRootSystemPromptOpening,
 } from '@codebuff/common/constants/free-agents'
 import {
@@ -21,6 +22,8 @@ import { describe, test, expect } from 'bun:test'
 
 import base3, {
   CLI_FOLLOWUP_ORDER_RULE,
+  SINGLE_SUBAGENT_GUIDANCE,
+  SINGLE_SUBAGENT_SPAWNABLE_AGENTS,
   createBase3,
   createBase3CliRoot,
 } from '../base3'
@@ -94,7 +97,41 @@ const CLI_ROOTS = [
   base3FreeMuseSpark13,
 ]
 
+/** Every root id the CLI ships: each Freebuff model's own root, fast mode's,
+ *  and the catalog root built at send time. The eval arms are not in here. */
+const SHIPPED_FREEBUFF_ROOT_IDS: ReadonlySet<string> = new Set([
+  ...Object.values(FREEBUFF_CLI_BASE3_AGENT_ID_BY_MODEL),
+])
+
 describe('base3 CLI roots', () => {
+  test('gives every shipped Freebuff root one helper at a time, back by the allowlist', () => {
+    // The issue this serves (#1709) asks for ONE subagent the root waits on,
+    // not a fan-out. Both helpers are already free-mode allowlisted, so no new
+    // server-side entry is needed — and if one ever stops being allowlisted,
+    // every spawn of it 403s, so the ids are checked against that map here.
+    const shipped = CLI_ROOTS.filter((agent) =>
+      SHIPPED_FREEBUFF_ROOT_IDS.has(agent.id),
+    )
+    expect(shipped.length).toBeGreaterThan(15)
+    for (const agent of shipped) {
+      expect(agent.spawnableAgents).toEqual([...SINGLE_SUBAGENT_SPAWNABLE_AGENTS])
+      for (const helper of agent.spawnableAgents ?? []) {
+        expect(
+          FREE_MODE_AGENT_MODELS[helper]?.size ?? 0,
+          `${agent.id} -> ${helper} would 403 as free_mode_invalid_agent_model`,
+        ).toBeGreaterThan(0)
+      }
+      expect(agent.systemPrompt).toContain(SINGLE_SUBAGENT_GUIDANCE)
+      // Appended, so the section sits after the appendix and the canonical
+      // opening stays at byte 0 (asserted for every root above).
+      expect(
+        agent.systemPrompt!.indexOf(SINGLE_SUBAGENT_GUIDANCE),
+      ).toBeGreaterThan(
+        agent.systemPrompt!.indexOf('# Freebuff Meta-information'),
+      )
+    }
+  })
+
   test('keeps the efficiency flags the runtime reads', () => {
     // Fable 5.1 deliberately runs base2 for the trace campaign. The
     // count is asserted so a root added without the flags below cannot slip in
@@ -111,8 +148,14 @@ describe('base3 CLI roots', () => {
         compactionPolicyForModel(agent.model),
       )
       // Single loop: no subagents at all, which is what the harness IS.
-      expect(agent.spawnableAgents ?? []).toEqual([])
-      expect(agent.toolNames ?? []).not.toContain('spawn_agents')
+      expect(agent.spawnableAgents ?? []).toEqual(
+        SHIPPED_FREEBUFF_ROOT_IDS.has(agent.id)
+          ? [...SINGLE_SUBAGENT_SPAWNABLE_AGENTS]
+          : [],
+      )
+      expect((agent.toolNames ?? []).includes('spawn_agents')).toBe(
+        SHIPPED_FREEBUFF_ROOT_IDS.has(agent.id),
+      )
       // No per-turn instructions but the turn-ending note, and only for the
       // models that end turns on a status line. Written as a literal set, so a
       // refactor of base3's own list cannot move both sides at once.
