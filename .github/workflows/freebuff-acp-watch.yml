@@ -2,8 +2,9 @@ name: Official Freebuff ACP watcher
 
 # Fork-only watcher. It checks the official npm `freebuff` package's --help for
 # `--acp`; it never sends an ACP session/prompt, never uses a self-built binary
-# and never pushes to CodebuffAI. Merge this to the fork's default branch to
-# activate the schedule. Run it manually with the "Run workflow" button.
+# and never pushes to CodebuffAI. Merge this to the fork's default branch, then
+# open Actions -> Official Freebuff ACP watcher -> Enable workflow (scheduled
+# workflows start disabled in public forks), and run it once manually.
 #
 # The check result is cached per npm version, so the 50+ MB official binary is
 # downloaded only when a new version is published.
@@ -30,6 +31,8 @@ jobs:
     steps:
       - name: Check out the fork
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Read the latest official freebuff version
         id: version
@@ -44,7 +47,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .acp-watch-cache
-          key: freebuff-acp-watch-${{ steps.version.outputs.version }}
+          key: freebuff-acp-watch-v1-${{ steps.version.outputs.version }}
 
       - name: Check freebuff --help for --acp
         id: check
@@ -80,9 +83,13 @@ jobs:
 
           Next:
           1. `npm install -g freebuff@__VERSION__`
-          2. In T3 Code: Settings → Providers → Local ACP; command `freebuff`; args `--acp --trust-agents`.
-          3. Do a handshake and one small turn first. Use the official binary only; self-built or dev binaries are refused by the free-mode allowlist.
-          4. Keep [PR #1789](https://github.com/CodebuffAI/freebuff/pull/1789) as reference; no upstream push is needed.
+          2. Run `freebuff --help` once so the launcher downloads the real binary.
+          3. In T3 Code: Settings → Providers → Local ACP. Point the command at the launcher's real binary, not the npm shim:
+             - Windows: `%USERPROFILE%\.config\manicode\freebuff.exe`
+             - macOS/Linux: `~/.config/manicode/freebuff`
+             Args: `--acp --trust-agents`.
+          4. Do a handshake and one small turn first. If it is refused with `third_party_client_warning`, stop and do not retry with a self-built or dev binary; retries can record strikes.
+          5. Keep [PR #1789](https://github.com/CodebuffAI/freebuff/pull/1789) as reference; no upstream push is needed.
 
           Checked at __CHECKED_AT__ by `.github/workflows/freebuff-acp-watch.yml`. This check ran `freebuff --help` only; it did not send an ACP `session/prompt`.
           EOF
