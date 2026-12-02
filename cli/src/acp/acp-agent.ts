@@ -16,7 +16,7 @@
  *   tool_call       -> tool_call (pending)
  *   tool_result     -> tool_call_update (completed, with output content)
  *   error           -> agent_message_chunk (the readable reason; `notice` is
- *                      not a standard update every host renders)
+ *                      capability-gated, so not every host renders it)
  *   finish          -> the `session/prompt` response resolves (end_turn)
  *
  * Free-mode session admission is headless here (no TUI poll hook): before each
@@ -25,7 +25,8 @@
  * previousRun state stay in-memory per ACP connection. ACP session modes
  * expose the Freebuff model picker for hosts like T3 Code.
  */
-import { RequestError } from '@agentclientprotocol/sdk'
+import { RequestError, methods } from '@agentclientprotocol/sdk'
+import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_FREEBUFF_MODEL_ID,
   FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID,
@@ -57,8 +58,16 @@ import type { AgentMode } from '../utils/constants'
 
 import type { AgentContext } from '@agentclientprotocol/sdk'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
-import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
-import type { RunState } from '@codebuff/sdk'
+import type {
+  PrintModeEvent,
+  PrintModeToolResult,
+} from '@codebuff/common/types/print-mode'
+import type {
+  RunState,
+  ToolApprovalDecision,
+  ToolApprovalHandler,
+  ToolApprovalRequest,
+} from '@codebuff/sdk'
 import type { ContentBlock, ToolKind } from '@agentclientprotocol/sdk'
 
 /** Coarse ACP tool kind per Freebuff tool name. Unknown tools stay `other`. */
@@ -66,6 +75,7 @@ const TOOL_KINDS: Record<string, ToolKind> = {
   read_files: 'read',
   write_file: 'edit',
   edit_file: 'edit',
+  str_replace: 'edit',
   apply_patch: 'edit',
   find_files: 'search',
   code_search: 'search',
@@ -73,6 +83,18 @@ const TOOL_KINDS: Record<string, ToolKind> = {
   run_terminal_command: 'execute',
   update_todo_list: 'think',
 }
+
+/**
+ * Tools whose effects leave the session (a shell command, a file change). The
+ * host is asked before these run; reads, searches, web fetches and todos never
+ * interrupt the turn.
+ */
+const APPROVAL_REQUIRED_TOOLS = new Set([
+  'run_terminal_command',
+  'write_file',
+  'str_replace',
+  'apply_patch',
+])
 
 /** The ACP update a PrintModeEvent maps to. */
 export type AcpUpdate =
@@ -105,6 +127,8 @@ export type AcpTurnRequest = {
   previousRun: RunState | null
   signal: AbortSignal
   onEvent: (event: PrintModeEvent) => void | Promise<void>
+  /** Ask the editor before a side-effecting tool runs. Omitted: run it. */
+  requestPermission?: ToolApprovalHandler
 }
 
 export type AcpTurnResult = {
@@ -127,6 +151,8 @@ type AcpSession = {
   pendingPrompt: AbortController | null
   /** Tool calls opened this turn that never reached a terminal status. */
   openToolCalls: Set<string>
+  /** Tools the host answered `allow_always` for, for this session. */
+  approvedTools: Set<string>
 }
 
 /** Compiled free models offered as ACP session modes (T3 model picker). */
@@ -155,39 +181,68 @@ const ACP_AGENT_MODE_ENTRIES = AGENT_MODES.map((id) => ({
   description: `Agent mode ${id} → ${AGENT_MODE_TO_ID[id]} / ${AGENT_MODE_TO_COST_MODE[id]}`,
 }))
 
-/** Make Freebuff gate / allowlist refusals readable in T3. */
-export function formatFreebuffAcpError(message: string): string {
+/** The refusal classes Freebuff reports, as an ACP host should present them. */
+export type FreebuffRefusalKind =
+  | 'third_party'
+  | 'prompt_policy'
+  | 'rate_limit'
+  | 'waiting_room'
+
+/**
+ * Classify a Freebuff gate / allowlist message, or null for an ordinary
+ * failure. One list, so the readable host message and the turn's stopReason
+ * cannot disagree about what counts as a refusal.
+ */
+export function freebuffRefusalKind(
+  message: string,
+): FreebuffRefusalKind | null {
   const lower = message.toLowerCase()
   if (
     lower.includes('third_party_client') ||
     lower.includes('third-party client')
   ) {
-    return (
-      'Freebuff refused this request: free mode only works through the official ' +
-      'Freebuff CLI, Freebuff Desktop, or freebuff.com — not a third-party host. ' +
-      'T3 Local ACP needs an allowlisted Freebuff build with --acp. ' +
-      'Original: ' +
-      message
-    )
+    return 'third_party'
   }
   if (
     lower.includes('prompt_policy') ||
     lower.includes('scripted or automated')
   ) {
-    return (
-      'Freebuff refused this prompt under its usage policy (scripted/automated or ' +
-      'repeated messages). Wait for the daily strike reset, or send a different prompt. ' +
-      'Original: ' +
-      message
-    )
+    return 'prompt_policy'
   }
   if (lower.includes('rate_limited') || lower.includes('session limit')) {
-    return `Freebuff session limit: ${message}`
+    return 'rate_limit'
   }
   if (lower.includes('waiting_room') || lower.includes('start a session')) {
-    return `Freebuff session required: ${message}`
+    return 'waiting_room'
   }
-  return message
+  return null
+}
+
+/** Make Freebuff gate / allowlist refusals readable in T3. */
+export function formatFreebuffAcpError(message: string): string {
+  switch (freebuffRefusalKind(message)) {
+    case 'third_party':
+      return (
+        'Freebuff refused this request: free mode only works through the official ' +
+        'Freebuff CLI, Freebuff Desktop, or freebuff.com — not a third-party host. ' +
+        'T3 Local ACP needs an allowlisted Freebuff build with --acp. ' +
+        'Original: ' +
+        message
+      )
+    case 'prompt_policy':
+      return (
+        'Freebuff refused this prompt under its usage policy (scripted/automated or ' +
+        'repeated messages). Wait for the daily strike reset, or send a different prompt. ' +
+        'Original: ' +
+        message
+      )
+    case 'rate_limit':
+      return `Freebuff session limit: ${message}`
+    case 'waiting_room':
+      return `Freebuff session required: ${message}`
+    default:
+      return message
+  }
 }
 
 function defaultModelId(): string {
@@ -200,6 +255,84 @@ function defaultModelId(): string {
 
 function isAgentMode(value: string): value is AgentMode {
   return (AGENT_MODES as readonly string[]).includes(value)
+}
+
+/**
+ * A resource_link's URI as a path Freebuff's own tools can open.
+ *
+ * Editors send file mentions as `file://` URIs, but `read_files`, `glob` and
+ * `list_directory` take filesystem paths: a URI reaches the model as
+ * `file:///tmp/x.ts` and the model's `read_files` call fails on it. Decode it
+ * here, on the platform the agent runs on, and leave any other scheme alone.
+ */
+function resourceLinkPath(uri: string): string {
+  if (!uri.startsWith('file:')) return uri
+  try {
+    return fileURLToPath(uri)
+  } catch {
+    // Not a file URL this platform can decode: keep what the editor sent.
+    return uri
+  }
+}
+
+/**
+ * The text a prompt turn sends to the model.
+ *
+ * Baseline ACP requires agents to accept `text` and `resource_link` content
+ * blocks. An editor's file mention arrives as a `resource_link`; dropping it
+ * (the old mapping kept text only) left a link-only prompt empty and the turn
+ * failed as "Prompt contained no text content". Freebuff reads files with its
+ * own tools, so the link becomes a path the model can open.
+ */
+export function promptText(blocks: ContentBlock[]): string {
+  const lines: string[] = []
+  for (const block of blocks) {
+    if (block.type === 'text') {
+      if (block.text) lines.push(block.text)
+    } else if (block.type === 'resource_link') {
+      const label = block.title || block.name || block.uri
+      lines.push(`${label}: ${resourceLinkPath(block.uri)}`)
+    }
+  }
+  return lines.join('\n').trim()
+}
+
+/**
+ * Whether a tool result reports failure.
+ *
+ * `errorMessage` is the SDK's failure shape: a denied permission, a refused
+ * BYOK tool, a tool that threw. `run_terminal_command` additionally carries
+ * `command` plus an exit code, where a non-zero exit is a failure — except
+ * exit 1 with no output at all, which is POSIX `false`, how grep says "no
+ * match" and how `test` answers. Output on either stream means the command
+ * had something to report (eslint findings, a failing test), so it failed. A
+ * background process the runtime marked `error` is failed too. Anything else
+ * stays `completed`, because no other tool's payload states success. This is
+ * also what makes a denied tool paint red in T3 instead of green.
+ */
+function toolResultFailed(output: PrintModeToolResult['output']): boolean {
+  for (const part of output) {
+    if (part.type !== 'json') continue
+    const value = part.value
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+    const result = value as {
+      command?: unknown
+      exitCode?: unknown
+      stdout?: unknown
+      stderr?: unknown
+      errorMessage?: unknown
+      backgroundProcessStatus?: unknown
+    }
+    if (typeof result.errorMessage === 'string' && result.errorMessage) {
+      return true
+    }
+    if (result.backgroundProcessStatus === 'error') return true
+    if (typeof result.command !== 'string') continue
+    if (typeof result.exitCode !== 'number' || result.exitCode === 0) continue
+    if (result.exitCode === 1 && !result.stdout && !result.stderr) continue
+    return true
+  }
+  return false
 }
 
 function isAbortError(error: unknown): boolean {
@@ -243,6 +376,7 @@ export class FreebuffAcpAgent {
       previousRun: null,
       pendingPrompt: null,
       openToolCalls: new Set(),
+      approvedTools: new Set(),
     })
     return sessionId
   }
@@ -292,6 +426,79 @@ export class FreebuffAcpAgent {
 
   hasSession(sessionId: string): boolean {
     return this.sessions.has(sessionId)
+  }
+
+  /**
+   * Ask the host before a tool whose effects leave the session runs.
+   *
+   * Only `APPROVAL_REQUIRED_TOOLS` ask; the runtime has already emitted the
+   * `tool_call` update, so the host has a card to attach the decision to. The
+   * request carries ACP's cancellation signal, so `session/cancel` settles it
+   * instead of leaving the turn waiting on a dialog nobody will answer.
+   * `allow_always` is remembered per session. A client that cannot answer (an
+   * older or minimal one) keeps the old behaviour: the tool runs.
+   */
+  private async askToolPermission(params: {
+    session: AcpSession
+    sessionId: string
+    cx: AgentContext
+    signal: AbortSignal
+    request: ToolApprovalRequest
+  }): Promise<ToolApprovalDecision> {
+    const { session, sessionId, cx, signal, request } = params
+    if (!APPROVAL_REQUIRED_TOOLS.has(request.toolName)) return 'allow'
+    if (session.approvedTools.has(request.toolName)) return 'allow'
+    if (signal.aborted) return 'deny'
+
+    const input =
+      request.input &&
+      typeof request.input === 'object' &&
+      !Array.isArray(request.input)
+        ? (request.input as Record<string, unknown>)
+        : {}
+    try {
+      const response = await cx.request(
+        methods.client.session.requestPermission,
+        {
+          sessionId,
+          toolCall: {
+            toolCallId: request.toolCallId ?? crypto.randomUUID(),
+            title: this.toolTitle(request.toolName, input),
+            name: request.toolName,
+            kind: TOOL_KINDS[request.toolName] ?? 'other',
+            status: 'pending',
+            rawInput: request.input,
+          },
+          options: [
+            { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+            {
+              optionId: 'allow_always',
+              name: 'Always allow',
+              kind: 'allow_always',
+            },
+            { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+          ],
+        },
+        // A cancel settles this request (`cancelled` outcome) instead of
+        // leaving the turn blocked on the host's answer.
+        { cancellationSignal: signal, stopWaitingOnCancel: true },
+      )
+      if (signal.aborted) return 'deny'
+      if (response.outcome.outcome !== 'selected') return 'deny'
+      if (response.outcome.optionId === 'allow_always') {
+        session.approvedTools.add(request.toolName)
+        return 'allow'
+      }
+      return response.outcome.optionId === 'allow_once' ? 'allow' : 'deny'
+    } catch (error) {
+      // Cancelled while the host was deciding: deny, never run it.
+      if (signal.aborted) return 'deny'
+      this.logger.warn(
+        { error, toolName: request.toolName },
+        '[acp] permission request failed; running the tool',
+      )
+      return 'allow'
+    }
   }
 
   /** Human title for a tool call, from its input. Kept deliberately small:
@@ -362,7 +569,8 @@ export class FreebuffAcpAgent {
           update: {
             sessionUpdate: 'tool_call_update',
             toolCallId: event.toolCallId,
-            status: 'completed',
+            // A failed `pnpm test` or a denied tool must not paint green in T3.
+            status: toolResultFailed(event.output) ? 'failed' : 'completed',
             content: content.map((c) => ({
               type: 'content' as const,
               content: c,
@@ -379,6 +587,12 @@ export class FreebuffAcpAgent {
     }
   }
 
+  /**
+   * `session/request_permission` for one side-effecting tool call.
+   *
+   * Reads and searches never ask. A deny becomes a tool-level refusal the
+   * model can read, not a failed turn. See `askToolPermission` for the rest.
+   */
   async prompt(
     sessionId: string,
     promptBlocks: ContentBlock[],
@@ -395,10 +609,7 @@ export class FreebuffAcpAgent {
       )
     }
 
-    const prompt = promptBlocks
-      .map((b) => (b.type === 'text' ? b.text : ''))
-      .join('\n')
-      .trim()
+    const prompt = promptText(promptBlocks)
     if (!prompt) {
       throw RequestError.invalidParams(
         {},
@@ -409,6 +620,15 @@ export class FreebuffAcpAgent {
     const abort = new AbortController()
     session.pendingPrompt = abort
     session.openToolCalls.clear()
+
+    const requestPermission: ToolApprovalHandler = (request) =>
+      this.askToolPermission({
+        session,
+        sessionId,
+        cx,
+        signal: abort.signal,
+        request,
+      })
 
     const notify = async (update: AcpUpdate) => {
       await cx.notify('session/update', { sessionId, update } as never)
@@ -429,6 +649,16 @@ export class FreebuffAcpAgent {
       streamedText = true
     }
 
+    // Every tool call this turn opens must reach a terminal status, on every
+    // way out of the turn. A client showing a pending call with no way to
+    // finish is the one tool-call bug users notice.
+    const closeOpenToolCalls = async (status: 'completed' | 'failed') => {
+      for (const toolCallId of session.openToolCalls) {
+        await notify({ sessionUpdate: 'tool_call_update', toolCallId, status })
+      }
+      session.openToolCalls.clear()
+    }
+
     try {
       // Pin the session's chosen model before admission/run. Admission may
       // fall back to another model; defaultRunTurn re-syncs the store to the
@@ -441,6 +671,7 @@ export class FreebuffAcpAgent {
         mode: session.mode,
         previousRun: session.previousRun,
         signal: abort.signal,
+        requestPermission,
         onEvent: async (event: PrintModeEvent) => {
           if (abort.signal.aborted) return
           // Track the calls this turn leaves open so they can be closed at the
@@ -464,29 +695,22 @@ export class FreebuffAcpAgent {
       })
 
       // Close any tool call left open so clients never show a spinner forever.
-      for (const toolCallId of session.openToolCalls) {
-        await notify({
-          sessionUpdate: 'tool_call_update',
-          toolCallId,
-          status: abort.signal.aborted ? 'failed' : 'completed',
-        })
-      }
-      session.openToolCalls.clear()
+      await closeOpenToolCalls(abort.signal.aborted ? 'failed' : 'completed')
 
       session.previousRun = result.previousRun
       return abort.signal.aborted ? 'cancelled' : 'end_turn'
     } catch (error) {
+      // Whatever ends the turn — cancel, a refusal, or a real failure — no
+      // tool call may be left without a terminal status. This used to happen
+      // only on cancel, so a thrown error left the client spinning forever.
+      try {
+        await closeOpenToolCalls('failed')
+      } catch {
+        // The stream is already failing; report the turn error, not the write.
+      }
       // Cancel must resolve as stopReason cancelled — never as a JSON-RPC
       // Internal error (ACP clients surface those to the user).
       if (abort.signal.aborted || isAbortError(error)) {
-        for (const toolCallId of session.openToolCalls) {
-          await notify({
-            sessionUpdate: 'tool_call_update',
-            toolCallId,
-            status: 'failed',
-          })
-        }
-        session.openToolCalls.clear()
         return 'cancelled'
       }
       // A refused admission is not a protocol failure: the editor should keep
@@ -494,6 +718,12 @@ export class FreebuffAcpAgent {
       // send again instead of reconnecting the agent. Report exactly once —
       // agent message + refusal stopReason, never also throw.
       if (error instanceof AcpSessionError) {
+        await notifyReason(error.message)
+        return 'refusal'
+      }
+      // A gate refusal can also arrive as a run-level throw rather than
+      // admission; present it the same way, not as a JSON-RPC Internal error.
+      if (error instanceof Error && freebuffRefusalKind(error.message)) {
         await notifyReason(error.message)
         return 'refusal'
       }
@@ -512,7 +742,15 @@ export class FreebuffAcpAgent {
  *  the TUI's send-message flow takes. */
 const defaultRunTurn = async (request: AcpTurnRequest): Promise<AcpTurnResult> => {
   const client = await getCodebuffClient()
-  if (!client) throw RequestError.authRequired({})
+  if (!client) {
+    // A refusal the editor can show, not -32000 authRequired: `initialize`
+    // advertises no auth methods, so a JSON-RPC auth error leaves T3/Zed with
+    // nothing to act on. This resolves the turn with a readable instruction and
+    // keeps the session usable after `freebuff login`.
+    throw new AcpSessionError(
+      'Not signed in. Run `freebuff login` on this machine, then send the prompt again.',
+    )
+  }
 
   const agentDefinitions = loadAgentDefinitions()
 
@@ -537,6 +775,7 @@ const defaultRunTurn = async (request: AcpTurnRequest): Promise<AcpTurnResult> =
     previousRun: request.previousRun ?? undefined,
     cwd: request.cwd,
     signal: request.signal,
+    toolApproval: request.requestPermission,
     costMode: AGENT_MODE_TO_COST_MODE[request.mode],
     ...(admission
       ? {
@@ -550,8 +789,14 @@ const defaultRunTurn = async (request: AcpTurnRequest): Promise<AcpTurnResult> =
   } as never)) as RunState
 
   if (result.output?.type === 'error' && !request.signal.aborted) {
-    // A failed run still resolves the turn. Surface it, or the client shows a
-    // successful turn that produced nothing.
+    // A gate refusal is a turn-level refusal, not assistant text: throw it
+    // through the same refusal path as a refused admission, so the host gets
+    // stopReason "refusal" as well as the readable reason.
+    if (freebuffRefusalKind(result.output.message)) {
+      throw new AcpSessionError(result.output.message)
+    }
+    // Any other failed run still resolves the turn. Surface it, or the client
+    // shows a successful turn that produced nothing.
     logger.warn(
       { error: result.output.message },
       '[acp] turn ended with an error',
