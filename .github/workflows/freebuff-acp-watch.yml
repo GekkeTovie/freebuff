@@ -92,8 +92,7 @@ jobs:
             --state all \
             --limit 100 \
             --json number,title,state \
-            --jq '.[] | select(.title == "Official Freebuff --acp is available") | [.number, .state] | @tsv' \
-            | head -n 1)"
+            --jq '[.[] | select(.title == "Official Freebuff --acp is available")] | if length == 0 then "" else (.[0] | [.number, .state] | @tsv) end')"
 
           if [ -n "$existing" ]; then
             number="${existing%%$'\t'*}"
